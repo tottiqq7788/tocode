@@ -1,5 +1,4 @@
 import AppKit
-import CoreServices
 
 @MainActor
 private final class UnboundWeChat: WeChatAssociationControlling {
@@ -199,9 +198,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.willCloseNotification,
             object: nil
         )
-        if TocodePreferences.SettingsWindowLaunch.shouldPresent(launchedAsLoginItem: launchedAsLoginItem()) {
-            controller.showSettings()
-        }
         keepMenuBarResident()
     }
 
@@ -221,15 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 登录项的打开事件带 keyAELaunchedAsLogInItem。没有这个参数，就是用户自己打开的。
-    private func launchedAsLoginItem() -> Bool {
-        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
-        return event.eventID == kAEOpenApplication
-            && event.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
-    }
-
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        controller?.showSettings()
         keepMenuBarResident()
         DispatchQueue.main.async { [weak self] in
             self?.keepMenuBarResident()

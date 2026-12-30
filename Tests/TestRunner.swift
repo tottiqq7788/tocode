@@ -1602,8 +1602,34 @@ func testSettingsWindowLaunch() {
         "登录项启动不弹出设置窗口"
     )
     expect(
-        TocodePreferences.SettingsWindowLaunch.shouldPresent(launchedAsLoginItem: false),
-        "用户打开应用时弹出设置窗口"
+        TocodePreferences.SettingsWindowLaunch.shouldPresent(launchedAsLoginItem: false) == false,
+        "用户打开应用时也不弹出窗口"
+    )
+}
+
+func testContentClickAndPanelMode() {
+    expect(PanelMode.forStatusClick(rightMouse: false) == .content, "左键打开内容")
+    expect(PanelMode.forStatusClick(rightMouse: true) == .settings, "右键打开设置")
+    expect(StatusSymbol.name == "folder.fill", "中间符号固定为文件夹")
+    expect(
+        ContentFileClickPolicy.decide(kind: .directory, option: false, command: false, shift: false) == .enterDirectory,
+        "普通点文件夹进入下一层"
+    )
+    expect(
+        ContentFileClickPolicy.decide(kind: .file, option: false, command: false, shift: false) == .copy,
+        "普通点文件复制"
+    )
+    expect(
+        ContentFileClickPolicy.decide(kind: .directory, option: true, command: true, shift: false) == .delete,
+        "同时按住时删除优先"
+    )
+    expect(
+        ContentFileClickPolicy.decide(kind: .file, option: false, command: true, shift: false) == .open,
+        "Command 打开"
+    )
+    expect(
+        ContentFileClickPolicy.decide(kind: .directory, option: false, command: false, shift: true) == .copy,
+        "Shift 多选不进入文件夹"
     )
 }
 
@@ -1660,14 +1686,14 @@ func testUserManualPages() {
     expect(joined.contains("一行一条") || joined.contains("换行"), "说明书说明多路径换行")
     expect(joined.contains("历史"), "说明书覆盖目录树历史同级")
     expect(joined.contains("始终从当前解析根的第一层开始"), "说明书写明根菜单不整页跳转")
-    expect(joined.contains("分隔线 →「历史」→「配置」→「终端」→「新增」"), "说明书写明根菜单底部结构")
+    expect(joined.contains("右上角，和名称同一行，是「历史」「配置」「终端」「新增」"), "说明书写明根这一层动作在右上角")
     expect(joined.contains("终端跟随（默认关）"), "说明书覆盖终端跟随开关")
     expect(joined.contains("hermes跟随（默认关）"), "说明书覆盖 hermes跟随开关")
     expect(joined.contains("当前打开的会话"), "说明书写明用当前打开会话找档案")
     expect(joined.contains("带关闭标记"), "说明书写明当前会话带关闭标记")
     expect(joined.contains("只属于另一个档案"), "说明书写明会话可改跟随另一个档案")
     expect(joined.contains("跟随新项目"), "说明书写明点进新项目后跟随新项目")
-    expect(joined.contains("只悬停展开不会更新"), "说明书写明悬停不写入历史")
+    expect(joined.contains("只点路径条不会更新"), "说明书写明点路径条不写入历史")
     expect(joined.contains("空格修饰键"), "说明书覆盖空格修饰键")
     expect(joined.contains("totti"), "说明书说明 totti")
     expect(joined.contains("250 毫秒"), "说明书写明点按时间")
@@ -1719,7 +1745,7 @@ func testUserManualPages() {
     expect(joined.contains("减弱动态效果"), "说明书说明减弱动态效果时不转")
     expect(!joined.contains("静默启动"), "说明书不再写静默启动")
     expect(joined.contains("平时只在菜单栏放一颗图标，不在程序坞"), "说明书说明平时不在程序坞")
-    expect(joined.contains("才会打开设置窗口"), "说明书说明打开应用才出现设置窗口")
+    expect(joined.contains("都不会自动打开窗口"), "说明书说明启动和再次打开都不自动开窗")
     expect(joined.contains("关掉窗口不会退出"), "说明书说明关闭窗口不退出")
     expect(!joined.contains("AK → 模型"), "说明书不再写 AK → 模型")
     expect(!joined.contains("AK → 密钥 → AI"), "说明书不再写 AK 下密钥路径")
@@ -9679,6 +9705,7 @@ struct TestRunnerMain {
         testStatusMenuKindCycles()
         testIconTurnEndsOnOneRevolution()
         testSettingsWindowLaunch()
+        testContentClickAndPanelMode()
         testStatusRingClickPassesThrough()
         testStatusRingGeometry()
         testDroppedAutomationTargets()

@@ -5,7 +5,7 @@ import IOKit
 import IOKit.ps
 import QuartzCore
 
-/// 菜单栏唯一图标当前打开的菜单。右键按这个顺序循环。不进入可分享配置。
+/// 旧的菜单类型。图标不再按它切换，右键也不再循环。保留读取，避免已写入的偏好变成未知值。
 enum StatusMenuKind: String, Equatable, CaseIterable {
     case files
     case windows
@@ -39,6 +39,21 @@ enum StatusMenuKind: String, Equatable, CaseIterable {
         guard let raw, let kind = StatusMenuKind(rawValue: raw) else { return .files }
         return kind
     }
+}
+
+/// 菜单栏点击打开哪一种大窗口。左键是内容，右键是设置。
+enum PanelMode: Equatable {
+    case content
+    case settings
+
+    static func forStatusClick(rightMouse: Bool) -> PanelMode {
+        rightMouse ? .settings : .content
+    }
+}
+
+/// 圆环中间的符号。固定为文件夹，不随点击变化。
+enum StatusSymbol {
+    static let name = "folder.fill"
 }
 
 struct StatusMenuKindStore {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 设置窗口的一级分页。二级分组在内容区顶部切换，一次只显示一组。
+/// 设置窗口的顶部标签。点开一页后，这一页的分组同时列出来。
 enum SettingsPage: Int, CaseIterable {
     case path
     case input

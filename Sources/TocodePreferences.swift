@@ -44,10 +44,10 @@ enum TocodePreferences {
         canonical.set(true, forKey: migratedKey)
     }
 
-    /// 登录项拉起不弹设置窗口。用户自己打开应用才弹。不读 tocode.silentLaunch。
+    /// 启动、登录项、访达、聚焦或再次打开都不自动弹窗。不读 tocode.silentLaunch。
     enum SettingsWindowLaunch {
         static func shouldPresent(launchedAsLoginItem: Bool) -> Bool {
-            !launchedAsLoginItem
+            false
         }
     }
 

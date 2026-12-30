@@ -79,229 +79,292 @@ protocol SettingsHosting: AnyObject {
 }
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class SettingsWindowController: NSObject {
+    static let panelWidth: CGFloat = 760
+    static let panelSize = NSSize(width: 760, height: 360)
+    /// 图标下沿到面板上沿的空隙，和 magpie 的菜单栏面板一样。
+    static let anchorGap: CGFloat = 6
+
     private weak var host: SettingsHosting?
-    private let sidebar = NSTableView()
-    private let tabs = NSSegmentedControl()
-    private let scroll = NSScrollView()
+    private let panel: MenuBarPanel
+    private let chrome = PanelChromeView(frame: NSRect(origin: .zero, size: SettingsWindowController.panelSize))
+    private let tabBar = PanelTabBar()
+    private let headerActions = NSStackView()
+    private weak var anchorView: NSView?
+    private let scroll = PanelScrollView()
     private let form = SettingsFormView()
+    private let browser = ContentPanel()
+    private var mode: PanelMode = .settings
     private var page: SettingsPage = .path
-    private var selectedSection: [SettingsPage: String] = [:]
     private var actions: [ObjectIdentifier: () -> Void] = [:]
-    private var suppressSelection = false
-    private var suppressTab = false
     private var restoreScrollOrigin: NSPoint?
+    private var shownModifiers: NSEvent.ModifierFlags = []
+    var ignoresScreenPoint: ((NSPoint) -> Bool)?
+    var onShown: ((Bool) -> Void)?
+    private var outsideGlobal: Any?
+    private var keyMonitor: Any?
+    private var flagMonitor: Any?
 
     init(host: SettingsHosting) {
         self.host = host
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        panel = MenuBarPanel(
+            contentRect: NSRect(origin: .zero, size: Self.panelSize),
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        window.title = "Tocode"
-        window.subtitle = "设置"
-        window.minSize = NSSize(width: 780, height: 480)
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
-        window.isReleasedWhenClosed = false
-        window.isRestorable = true
-        window.collectionBehavior = [.moveToActiveSpace]
-        window.toolbar = NSToolbar(identifier: "tocode.settings")
-        super.init(window: window)
-        window.delegate = self
-        let split = makeSplit()
-        split.preferredContentSize = NSSize(width: 920, height: 620)
-        window.contentViewController = split
-        window.setFrameAutosaveName("tocode.settings.window")
-        let designed = NSRect(x: 0, y: 0, width: 920, height: 620)
-        if window.frame.width < 900 || window.frame.height < 580 || window.frame.origin == .zero {
-            window.setFrame(designed, display: false)
-            window.center()
-        }
+        super.init()
+        panel.isFloatingPanel = true
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.isMovable = false
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.worksWhenModal = true
+        let content = makeContent()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        chrome.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: chrome.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: chrome.trailingAnchor),
+            content.topAnchor.constraint(equalTo: chrome.topAnchor),
+            content.bottomAnchor.constraint(equalTo: chrome.bottomAnchor),
+        ])
+        panel.contentView = chrome
+        browser.onChange = { [weak self] in self?.reloadForm() }
+        browser.windowProvider = { [weak self] in self?.panel }
+        browser.host = host as? ContentPanelHosting
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    func revealContent(anchoredTo anchor: NSView) {
+        mode = .content
+        browser.host = host as? ContentPanelHosting
+        browser.tab = .files
+        browser.showRoot()
+        present(anchoredTo: anchor, resetScroll: true)
     }
 
-    func reveal(page: SettingsPage, timerID: UUID? = nil) {
+    func reveal(anchoredTo anchor: NSView, page: SettingsPage, timerID: UUID? = nil) {
+        mode = .settings
         self.page = page
-        if timerID != nil {
-            selectedSection[.tools] = "timers"
-        }
-        sidebar.reloadData()
-        suppressSelection = true
-        sidebar.selectRowIndexes(IndexSet(integer: page.rawValue), byExtendingSelection: false)
-        suppressSelection = false
-        reloadForm(resetScroll: true)
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
+        present(anchoredTo: anchor, resetScroll: true)
         if let timerID {
             host?.settingsEditTimer(id: timerID)
             reloadForm()
         }
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        true
+    /// 贴在状态栏图标下面。无边框圆角，不激活应用，点外面或 Esc 收起。
+    private func present(anchoredTo anchor: NSView, resetScroll: Bool) {
+        anchorView = anchor
+        installMonitors()
+        reloadForm(resetScroll: resetScroll)
+        place(under: anchor)
+        guard !panel.isVisible else { return }
+        panel.alphaValue = 1
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.invalidateShadow()
+        onShown?(true)
     }
 
-    private func makeSplit() -> NSSplitViewController {
-        let sidebarController = NSViewController()
-        sidebarController.view = makeSidebar()
-        let contentController = NSViewController()
-        contentController.view = makeContent()
-        let split = NSSplitViewController()
-        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarController)
-        sidebarItem.minimumThickness = 196
-        sidebarItem.maximumThickness = 240
-        sidebarItem.canCollapse = false
-        let contentItem = NSSplitViewItem(viewController: contentController)
-        contentItem.minimumThickness = 520
-        split.addSplitViewItem(sidebarItem)
-        split.addSplitViewItem(contentItem)
-        split.splitView.autosaveName = "tocode.settings.split"
-        return split
+    private func place(under anchor: NSView) {
+        guard let anchorWindow = anchor.window else { return }
+        let button = anchorWindow.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        let screen = anchorWindow.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width = Self.panelWidth
+        let limit = max(160, button.minY - Self.anchorGap - visible.minY - 8)
+        let height = preferredHeight(limit: limit)
+        var x = button.midX - width / 2
+        x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
+        let y = button.minY - Self.anchorGap - height
+        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: panel.isVisible)
     }
 
-    private func makeSidebar() -> NSView {
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("page"))
-        column.resizingMask = .autoresizingMask
-        column.minWidth = 160
-        column.width = 196
-        sidebar.addTableColumn(column)
-        sidebar.headerView = nil
-        sidebar.rowHeight = 32
-        sidebar.style = .sourceList
-        sidebar.selectionHighlightStyle = .regular
-        sidebar.backgroundColor = .clear
-        sidebar.focusRingType = .none
-        sidebar.rowSizeStyle = .default
-        sidebar.intercellSpacing = NSSize(width: 0, height: 0)
-        sidebar.dataSource = self
-        sidebar.delegate = self
-        sidebar.allowsEmptySelection = false
-        sidebar.allowsColumnReordering = false
-        sidebar.allowsColumnResizing = false
-        sidebar.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        let scrollView = NSScrollView()
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = false
-        scrollView.documentView = sidebar
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView()
-        container.addSubview(scrollView)
-        NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 8),
-            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        return container
+    private func dismissPanel() {
+        guard panel.isVisible else { return }
+        panel.orderOut(nil)
+        removeMonitors()
+        onShown?(false)
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        outsideGlobal = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.closeIfScreenClickOutside()
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, event.keyCode == 53, event.window === self.panel, self.panel.attachedSheet == nil else {
+                return event
+            }
+            self.dismissPanel()
+            return nil
+        }
+        flagMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            guard let self, self.mode == .content else { return event }
+            let held = event.modifierFlags.intersection([.option, .command, .shift])
+            if held != self.shownModifiers {
+                self.shownModifiers = held
+                self.reloadForm()
+            }
+            return event
+        }
+    }
+
+    private func removeMonitors() {
+        if let outsideGlobal { NSEvent.removeMonitor(outsideGlobal) }
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let flagMonitor { NSEvent.removeMonitor(flagMonitor) }
+        outsideGlobal = nil
+        keyMonitor = nil
+        flagMonitor = nil
+    }
+
+    private func closeIfScreenClickOutside() {
+        guard panel.isVisible, panel.attachedSheet == nil else { return }
+        let point = NSEvent.mouseLocation
+        if panel.frame.contains(point) { return }
+        if ignoresScreenPoint?(point) == true { return }
+        dismissPanel()
     }
 
     private func makeContent() -> NSView {
-        tabs.segmentStyle = .automatic
-        tabs.trackingMode = .selectOne
-        tabs.target = self
-        tabs.action = #selector(tabChanged(_:))
-        tabs.translatesAutoresizingMaskIntoConstraints = false
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
         scroll.automaticallyAdjustsContentInsets = false
         scroll.borderType = .noBorder
         scroll.documentView = form
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        let container = NSView()
-        container.addSubview(tabs)
+        let logo = NSImageView()
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        logo.image = NSApp.applicationIconImage
+        logo.translatesAutoresizingMaskIntoConstraints = false
+        logo.setAccessibilityElement(false)
+        let title = NSTextField(labelWithString: "Tocode")
+        title.font = .systemFont(ofSize: 13, weight: .medium)
+        title.textColor = PanelColor.fg
+        title.translatesAutoresizingMaskIntoConstraints = false
+        title.setContentHuggingPriority(.required, for: .horizontal)
+        headerActions.orientation = .horizontal
+        headerActions.alignment = .centerY
+        headerActions.spacing = 2
+        headerActions.translatesAutoresizingMaskIntoConstraints = false
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(logo)
+        header.addSubview(title)
+        header.addSubview(headerActions)
+        tabBar.translatesAutoresizingMaskIntoConstraints = false
+        tabBar.onSelect = { [weak self] index in
+            self?.selectTab(index)
+        }
+        let container = NSView(frame: NSRect(origin: .zero, size: Self.panelSize))
+        container.addSubview(header)
+        container.addSubview(tabBar)
         container.addSubview(scroll)
         NSLayoutConstraint.activate([
-            tabs.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 28),
-            tabs.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor, constant: 12),
+            logo.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            logo.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            logo.widthAnchor.constraint(equalToConstant: 20),
+            logo.heightAnchor.constraint(equalToConstant: 20),
+            title.leadingAnchor.constraint(equalTo: logo.trailingAnchor, constant: 8),
+            title.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            headerActions.leadingAnchor.constraint(greaterThanOrEqualTo: title.trailingAnchor, constant: 12),
+            headerActions.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -10),
+            headerActions.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            header.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            header.heightAnchor.constraint(equalToConstant: 36),
+            tabBar.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            tabBar.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            tabBar.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 2),
+            tabBar.heightAnchor.constraint(equalToConstant: 26),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 8),
-            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            scroll.topAnchor.constraint(equalTo: tabBar.bottomAnchor, constant: 8),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
         ])
         return container
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        SettingsPage.allCases.count
+    /// 顶栏和页签占掉的高度之外，正文有多高，窗口就做多高。超过屏幕才滚动。
+    private func preferredHeight(limit: CGFloat) -> CGFloat {
+        form.needsLayout = true
+        panel.layoutIfNeeded()
+        form.layoutSubtreeIfNeeded()
+        let panelHeight = panel.contentView?.bounds.height ?? panel.frame.height
+        let scrollHeight = scroll.contentView.bounds.height
+        var chrome = panelHeight - scrollHeight
+        if chrome < 60 || chrome > 180 { chrome = 92 }
+        let content = max(form.bounds.height, 24)
+        return min(max(ceil(chrome + content), chrome + 24), limit)
     }
 
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let page = SettingsPage.allCases[row]
-        let identifier = NSUserInterfaceItemIdentifier("settings.page")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView
-            ?? SettingsSidebarCell(identifier: identifier)
-        cell.textField?.stringValue = page.title
-        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-        cell.imageView?.image = NSImage(
-            systemSymbolName: page.symbolName,
-            accessibilityDescription: page.title
-        )?.withSymbolConfiguration(config)
-        return cell
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !suppressSelection else { return }
-        let row = sidebar.selectedRow
-        guard SettingsPage.allCases.indices.contains(row) else { return }
-        page = SettingsPage.allCases[row]
-        reloadForm(resetScroll: true)
-    }
-
-    @objc private func tabChanged(_ sender: NSSegmentedControl) {
-        guard !suppressTab else { return }
-        let sections = page.sections
-        let index = sender.selectedSegment
-        guard sections.indices.contains(index) else { return }
-        selectedSection[page] = sections[index].id
+    private func selectTab(_ index: Int) {
+        if mode == .content {
+            browser.tab = ContentTab(rawValue: index) ?? .files
+        } else if let next = SettingsPage(rawValue: index) {
+            page = next
+        }
         reloadForm(resetScroll: true)
     }
 
     private func reloadForm(resetScroll: Bool = false) {
         actions.removeAll()
         syncTabControl()
-        form.setRows(rows(for: page))
+        if mode == .content {
+            browser.host = host as? ContentPanelHosting
+            form.setRows(browser.makeRows())
+            syncHeaderActions(browser.headerButtons())
+        } else {
+            form.setRows(rows(for: page))
+            syncHeaderActions([])
+        }
         if resetScroll {
             scroll.contentView.scroll(to: .zero)
             scroll.reflectScrolledClipView(scroll.contentView)
         }
+        if panel.isVisible, let anchorView {
+            place(under: anchorView)
+        }
+    }
+
+    private func syncHeaderActions(_ buttons: [NSView]) {
+        for view in headerActions.arrangedSubviews {
+            headerActions.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for button in buttons {
+            headerActions.addArrangedSubview(button)
+        }
     }
 
     private func syncTabControl() {
-        let sections = page.sections
-        suppressTab = true
-        defer { suppressTab = false }
-        if tabs.segmentCount != sections.count {
-            tabs.segmentCount = sections.count
-        }
-        for (index, section) in sections.enumerated() {
-            tabs.setLabel(section.title, forSegment: index)
-        }
-        let id = currentSectionID()
-        selectedSection[page] = id
-        tabs.selectedSegment = sections.firstIndex { $0.id == id } ?? 0
-    }
-
-    private func currentSectionID() -> String {
-        let sections = page.sections
-        if let stored = selectedSection[page], sections.contains(where: { $0.id == stored }) {
-            return stored
-        }
-        return sections[0].id
+        let labels = mode == .content
+            ? ["文件", "窗口", "书签"]
+            : SettingsPage.allCases.map(\.title)
+        let selected = mode == .content ? browser.tab.rawValue : page.rawValue
+        tabBar.setTabs(labels, selected: selected)
     }
 
     private func rows(for page: SettingsPage) -> [NSView] {
         guard let host else { return [] }
-        switch (page, currentSectionID()) {
+        var rows: [NSView] = page.sections.map { section in
+            PanelSection(title: section.title, rows: sectionRows(page, section.id, host))
+        }
+        if page == .general {
+            rows.append(quitFooter(host))
+        }
+        return rows
+    }
+
+    private func sectionRows(_ page: SettingsPage, _ section: String, _ host: SettingsHosting) -> [NSView] {
+        switch (page, section) {
         case (.path, "root"):
             return pathRootRows(host)
         case (.path, "follow"):
@@ -357,7 +420,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             toggle("终端跟随", on: host.settingsTerminalFollow, key: "terminalFollow"),
             toggle("codex跟随", on: host.settingsCodexFollow, key: "codexFollow"),
             toggle("hermes跟随", on: host.settingsHermesFollow, key: "hermesFollow"),
-            footnote("跟随只在对应应用处于前台时临时改目录树，不写回固定根。"),
+            footnote("只在对应应用处于前台时临时改文件列表，不写回固定根。"),
         ]
     }
 
@@ -510,7 +573,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     private func startupRows(_ host: SettingsHosting) -> [NSView] {
         [
             toggle("开机自启", on: host.settingsLaunchAtLogin, key: "login"),
-            footnote("显示的是系统登录项里的实际状态。登录后只留菜单栏图标，不打开这个窗口。"),
+            footnote("显示系统登录项里的真实状态。登录后只留菜单栏图标。"),
         ]
     }
 
@@ -527,33 +590,36 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     private func aboutRows(_ host: SettingsHosting) -> [NSView] {
         [
             button("说明书") { host.settingsShowManual() },
-            quitButton(host),
         ]
     }
 
+    private func quitFooter(_ host: SettingsHosting) -> NSView {
+        let note = PanelNote("关闭窗口不会退出 Tocode")
+        note.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let quit = PanelTextButton(title: "退出", kind: .danger)
+        quit.setContentHuggingPriority(.required, for: .horizontal)
+        quit.onClick = { host.settingsQuit() }
+        let row = NSStackView(views: [note, quit])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        note.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return row
+    }
+
     private func footnote(_ text: String) -> NSView {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .systemFont(ofSize: 12)
-        label.textColor = .secondaryLabelColor
-        label.maximumNumberOfLines = 0
-        label.preferredMaxLayoutWidth = 520
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return label
+        PanelFillRow(content: PanelNote(text))
     }
 
     private func pathLabel(_ text: String) -> NSView {
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        label.textColor = .labelColor
-        label.maximumNumberOfLines = 3
-        label.preferredMaxLayoutWidth = 560
-        return label
+        PanelFillRow(content: PanelNote(text, color: PanelColor.fg2, mono: true))
     }
 
     private func toggle(_ title: String, on: Bool, key: String, enabled: Bool = true) -> NSView {
         let label = NSTextField(labelWithString: title)
-        label.font = .systemFont(ofSize: 13)
-        label.textColor = enabled ? .labelColor : .disabledControlTextColor
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = enabled ? PanelColor.fg : PanelColor.faint
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let toggle = NSSwitch()
         toggle.state = on ? .on : .off
@@ -569,23 +635,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         row.alignment = .centerY
         row.distribution = .fill
         row.spacing = 12
-        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 420).isActive = true
-        return row
+        return PanelFillRow(content: row)
     }
 
-    private func button(_ title: String, work: @escaping () -> Void) -> NSButton {
-        let button = NSButton(title: title, target: self, action: #selector(runControl(_:)))
-        button.bezelStyle = .rounded
-        button.controlSize = .large
-        actions[ObjectIdentifier(button)] = work
+    private func button(_ title: String, kind: PanelTextButton.Kind = .action, work: @escaping () -> Void) -> NSView {
+        let button = PanelTextButton(title: title, kind: kind)
+        button.hoverOnCard = true
+        button.onClick = { [weak self] in
+            work()
+            self?.reloadForm()
+        }
         return button
     }
 
-    private func buttonRow(_ buttons: [NSButton]) -> NSView {
+    private func buttonRow(_ buttons: [NSView]) -> NSView {
         let row = NSStackView(views: buttons)
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 8
+        row.spacing = 6
         return row
     }
 
@@ -596,46 +663,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         work: @escaping () -> Void
     ) -> NSView {
         let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.textColor = PanelColor.fg
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let detailLabel = NSTextField(labelWithString: detail)
-        detailLabel.font = .systemFont(ofSize: 12)
-        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.font = .systemFont(ofSize: 11.5)
+        detailLabel.textColor = PanelColor.muted
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let text = NSStackView(views: [titleLabel, detailLabel])
         text.orientation = .vertical
         text.alignment = .leading
-        text.spacing = 2
-        let edit = button(actionTitle, work: work)
-        edit.controlSize = .regular
+        text.spacing = 1
+        text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let edit = button(actionTitle, kind: .text, work: work)
         let row = NSStackView(views: [text, edit])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
-        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 460).isActive = true
-        return row
-    }
-
-    private func quitButton(_ host: SettingsHosting) -> NSView {
-        let button = self.button("退出 Tocode") { host.settingsQuit() }
-        button.hasDestructiveAction = true
-        button.bezelStyle = .rounded
-        return padded(button, top: 18)
-    }
-
-    private func padded(_ view: NSView, top: CGFloat) -> NSView {
-        let wrap = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        wrap.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: wrap.leadingAnchor),
-            view.trailingAnchor.constraint(lessThanOrEqualTo: wrap.trailingAnchor),
-            view.topAnchor.constraint(equalTo: wrap.topAnchor, constant: top),
-            view.bottomAnchor.constraint(equalTo: wrap.bottomAnchor),
-        ])
-        return wrap
+        return PanelFillRow(content: row)
     }
 
     @objc private func runControl(_ sender: NSControl) {
@@ -676,32 +723,54 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     }
 }
 
-private final class SettingsSidebarCell: NSTableCellView {
-    init(identifier: NSUserInterfaceItemIdentifier) {
-        super.init(frame: .zero)
-        self.identifier = identifier
-        let image = NSImageView()
-        let text = NSTextField(labelWithString: "")
-        text.font = .systemFont(ofSize: 13)
-        text.lineBreakMode = .byTruncatingTail
-        text.isEditable = false
-        text.isSelectable = false
-        text.refusesFirstResponder = true
-        image.translatesAutoresizingMaskIntoConstraints = false
-        text.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(image)
-        addSubview(text)
-        imageView = image
-        textField = text
-        NSLayoutConstraint.activate([
-            image.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            image.centerYAnchor.constraint(equalTo: centerYAnchor),
-            image.widthAnchor.constraint(equalToConstant: 18),
-            image.heightAnchor.constraint(equalToConstant: 18),
-            text.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 8),
-            text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            text.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+/// 滚动条宽度为 0，也不绘制。滚轮和触控板仍能滚动。
+private final class PanelScrollView: NSScrollView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        hasVerticalScroller = true
+        hasHorizontalScroller = false
+        scrollerStyle = .overlay
+        autohidesScrollers = false
+        verticalScroller = InvisibleScroller()
+    }
+
+    override func tile() {
+        super.tile()
+        if !(verticalScroller is InvisibleScroller) {
+            verticalScroller = InvisibleScroller()
+        }
+        verticalScroller?.isHidden = true
+        horizontalScroller?.isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private final class InvisibleScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        0
+    }
+
+    override func draw(_ dirtyRect: NSRect) {}
+}
+
+private final class MenuBarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class PanelChromeView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
     }
 
     @available(*, unavailable)
@@ -709,15 +778,12 @@ private final class SettingsSidebarCell: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(point) ? self : nil
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard let table = enclosingScrollView?.documentView as? NSTableView else { return }
-        let row = table.row(for: self)
-        guard row >= 0 else { return }
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+    override func updateLayer() {
+        let palette = PanelPalette.resolve(effectiveAppearance)
+        let color = palette.bg.withAlphaComponent(palette.dark ? 0.97 : 0.98)
+        layer?.backgroundColor = color.cgColor
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
     }
 }
 
@@ -728,17 +794,17 @@ private final class SettingsFormView: NSView {
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        super.init(frame: NSRect(x: 0, y: 0, width: SettingsWindowController.panelWidth, height: 200))
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 28),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -28),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -28),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -16),
         ])
     }
 
@@ -769,14 +835,13 @@ private final class SettingsFormView: NSView {
         }
         layingOut = true
         defer { layingOut = false }
-        let width = max(enclosingScrollView?.contentView.bounds.width ?? bounds.width, 1)
+        let rawWidth = enclosingScrollView?.contentView.bounds.width ?? bounds.width
+        let width = rawWidth > 100 ? rawWidth : SettingsWindowController.panelWidth
         if abs(bounds.width - width) > 0.5 {
             setFrameSize(NSSize(width: width, height: max(bounds.height, 1)))
         }
         stack.layoutSubtreeIfNeeded()
-        let fitted = stack.fittingSize.height + 48
-        let visible = enclosingScrollView?.contentView.bounds.height ?? fitted
-        let height = max(fitted, visible)
+        let height = ceil(stack.fittingSize.height + 20)
         if abs(bounds.height - height) > 0.5 || abs(bounds.width - width) > 0.5 {
             setFrameSize(NSSize(width: width, height: height))
         }

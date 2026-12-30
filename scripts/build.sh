@@ -30,7 +30,7 @@ for file in Sources/*.swift; do
     TocodeCLI.swift)
       CLI_SOURCES+=("$file")
       ;;
-    TocodeApp.swift|AppDelegate.swift|StatusItemController.swift|MenuBuilder.swift)
+    TocodeApp.swift|AppDelegate.swift|StatusItemController.swift|MenuBuilder.swift|SettingsWindowController.swift|ContentPanel.swift|PanelLook.swift)
       APP_SOURCES+=("$file")
       ;;
     BookmarkNativeHostMain.swift)

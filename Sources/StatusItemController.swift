@@ -29,11 +29,10 @@ final class MenuOpenNote: NSObject, NSMenuDelegate {
 
 /// 一颗菜单栏图标：左键打开当前菜单，右键在文件、窗口、书签之间切换。
 @MainActor
-final class StatusItemController: NSObject, SettingsHosting {
+final class StatusItemController: NSObject, SettingsHosting, ContentPanelHosting {
     private let statusItem: NSStatusItem
     private var ringView: StatusRingIconView?
     private var ringSample = StatusRingSample()
-    private let menuKind = StatusMenuKindStore()
     private var meterTimer: Timer?
     private let outputWatch = StatusOutputLevelWatch()
     private var settingsWindow: SettingsWindowController?
@@ -167,11 +166,33 @@ final class StatusItemController: NSObject, SettingsHosting {
         requestNotificationAuthorization()
     }
 
+    func showContent() {
+        preparePanel()
+        guard let button = statusItem.button else { return }
+        settingsWindow?.revealContent(anchoredTo: button)
+    }
+
     func showSettings(page: SettingsPage = .path, timerID: UUID? = nil) {
+        preparePanel()
+        guard let button = statusItem.button else { return }
+        settingsWindow?.reveal(anchoredTo: button, page: page, timerID: timerID)
+    }
+
+    private func preparePanel() {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(host: self)
         }
-        settingsWindow?.reveal(page: page, timerID: timerID)
+        settingsWindow?.ignoresScreenPoint = { [weak self] point in
+            self?.statusButtonScreenRect()?.contains(point) ?? false
+        }
+        settingsWindow?.onShown = { [weak self] shown in
+            self?.statusItem.button?.highlight(shown)
+        }
+    }
+
+    private func statusButtonScreenRect() -> NSRect? {
+        guard let button = statusItem.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
     private func installStatusItem() {
@@ -189,22 +210,17 @@ final class StatusItemController: NSObject, SettingsHosting {
         canvas.autoresizingMask = [.width, .height]
         button.addSubview(canvas)
         ringView = canvas
-        applyMenuKind()
-        canvas.animateTurn()
-    }
-
-    private func applyMenuKind() {
         updateIcon()
+        canvas.animateTurn()
     }
 
     private func updateIcon() {
         guard let button = statusItem.button else { return }
-        let kind = menuKind.kind()
         if button.image?.size != StatusRingIcon.canvas {
             button.image = NSImage(size: StatusRingIcon.canvas)
         }
-        ringView?.update(sample: ringSample, symbol: kind.symbolName, title: kind.title)
-        let help = "左键\(kind.title)，右键切换"
+        ringView?.update(sample: ringSample, symbol: StatusSymbol.name, title: "Tocode")
+        let help = "左键打开内容，右键打开设置"
         button.toolTip = help
         button.setAccessibilityLabel(help)
     }
@@ -249,19 +265,12 @@ final class StatusItemController: NSObject, SettingsHosting {
 
     @objc private func handleClick(_ sender: Any?) {
         if isPresentingStatusMenu { return }
-        guard let event = NSApp.currentEvent, let button = statusItem.button else { return }
-        if event.type == .rightMouseUp {
-            menuKind.cycle()
-            applyMenuKind()
-            return
-        }
-        switch menuKind.kind() {
-        case .files:
-            showDirectoryMenu(on: button)
-        case .windows:
-            showDesktopWindowMenu(on: button)
-        case .bookmarks:
-            showBookmarkMenu(on: button)
+        guard let event = NSApp.currentEvent else { return }
+        switch PanelMode.forStatusClick(rightMouse: event.type == .rightMouseUp) {
+        case .content:
+            showContent()
+        case .settings:
+            showSettings()
         }
     }
 
@@ -1474,6 +1483,85 @@ extension StatusItemController {
     func settingsImport() { importPortableSettings() }
     func settingsShowManual() { showUserManual() }
     func settingsQuit() { NSApp.terminate(nil) }
+
+    func contentDirectoryRoot() -> String { resolveDirectoryRoot() }
+
+    func contentListing(_ directory: String) -> ContentDirectoryListing {
+        guard fs.isExistingDirectory(directory) else { return .unreadable }
+        guard (try? FileManager.default.contentsOfDirectory(atPath: directory)) != nil else {
+            return .unreadable
+        }
+        return .entries(fs.entries(in: directory, includeHidden: visibility.currentShowAllFiles()))
+    }
+
+    func contentIsDirectory(_ path: String) -> Bool { fs.isExistingDirectory(path) }
+
+    func contentLastClickedPath() -> String? { DirectoryMenuResumeStore().load() }
+
+    func contentRememberClicked(_ path: String) { DirectoryMenuResumeStore().save(path) }
+
+    func contentCopy(_ paths: [String]) {
+        if paths.count == 1, let path = paths.first {
+            clipboard.copyPath(path)
+        } else {
+            clipboard.copyPaths(paths)
+        }
+    }
+
+    func contentOpen(_ path: String, kind: FileSystemService.Kind) throws {
+        let opener = NSWorkspaceItemOpener()
+        switch kind {
+        case .directory:
+            try opener.revealDirectoryInFinder(path)
+        case .file:
+            try opener.openFileWithDefaultApplication(path)
+        }
+    }
+
+    func contentTrash(_ path: String) throws { try fs.trashItem(at: path) }
+
+    func contentClear(_ directory: String) throws { try fs.trashContents(of: directory) }
+
+    func contentCreateFile(in directory: String, name: String, format: FileFormat) throws -> String {
+        try fs.createFile(in: directory, name: name, format: format)
+    }
+
+    func contentCreateDirectory(in directory: String, name: String) throws -> String {
+        try fs.createDirectory(in: directory, name: name)
+    }
+
+    func contentOpenTerminal(_ directory: String) throws {
+        let binding = try SystemDirectoryTerminalLauncher().openTerminal(at: directory)
+        terminalWindows.remember(binding)
+    }
+
+    func contentCopyFinderSelection() { copyFinderSelectedPath() }
+
+    func contentReadClipboard() { readClipboard() }
+
+    func contentChooseRoot() { chooseRoot() }
+
+    func contentResetRoot() { resetRoot() }
+
+    func contentFollow() -> (finder: Bool, terminal: Bool, codex: Bool, hermes: Bool) {
+        (finderFollow.followEnabled, terminalFollow.followEnabled, codexSync.syncEnabled, hermesFollow.followEnabled)
+    }
+
+    func contentSetFinderFollow(_ on: Bool) { settingsSetFinderFollow(on) }
+    func contentSetTerminalFollow(_ on: Bool) { settingsSetTerminalFollow(on) }
+    func contentSetCodexFollow(_ on: Bool) { settingsSetCodexFollow(on) }
+    func contentSetHermesFollow(_ on: Bool) { settingsSetHermesFollow(on) }
+
+    func contentWindows() -> [DesktopMenuEntry]? { desktopCatalog.loadMenu() }
+
+    func contentActivateWindow(_ command: DesktopWindowCommand) { runDesktopCommand(command) }
+
+    func contentBookmarks() -> [BookmarkMenuNode] { BookmarkMenuModel.roots(from: bookmarkSync.snapshot) }
+
+    func contentOpenBookmark(_ url: String) {
+        guard let target = URL(string: url), target.scheme != nil else { return }
+        NSWorkspace.shared.open(target)
+    }
 
     private func menuSender(_ value: Any) -> NSMenuItem {
         let item = NSMenuItem()

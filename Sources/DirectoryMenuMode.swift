@@ -53,6 +53,34 @@ enum DirectoryMenuBottomAction: Equatable {
     case access
 }
 
+/// 内容窗口里点一条文件或文件夹时做什么。普通点文件夹进入下一层，普通点文件复制。
+enum ContentFileClick: Equatable {
+    case enterDirectory
+    case copy
+    case delete
+    case open
+}
+
+enum ContentFileClickPolicy {
+    static func decide(
+        kind: FileSystemService.Kind,
+        option: Bool,
+        command: Bool,
+        shift: Bool
+    ) -> ContentFileClick {
+        switch DirectoryMenuMode.resolve(option: option, command: command) {
+        case .delete:
+            return .delete
+        case .access:
+            return .open
+        case .normal:
+            if shift { return .copy }
+            if kind == .directory { return .enterDirectory }
+            return .copy
+        }
+    }
+}
+
 enum WorkspaceItemOpenError: LocalizedError {
     case directoryUnavailable(String)
     case fileUnavailable(String)
